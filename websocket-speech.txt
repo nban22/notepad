@@ -1,0 +1,145 @@
+title Flow 1 — Meeting start → Speech processing → Recap (current state, 2026-05-26)
+
+actor Client
+participant MeetingController
+participant MeetingGateway
+participant MeetingService
+database meetings
+participant SonioxProvider
+participant Soniox
+participant SentenceAggregator
+participant SpeechService
+database speech_jobs
+participant OpenAIWhisper
+participant RecapGenerator
+participant OpenAIGPT
+participant CoinService
+database coin_balances
+participant EventBus
+participant StorageR2
+
+autonumber 1
+
+==Phase A — Create meeting (REST)==
+Client->MeetingController: POST /meetings\n{title, language, storageKey?}
+MeetingController->MeetingService: create(userId, dto)
+MeetingService->meetings: INSERT meeting\nstatus=PENDING, segments=[]
+MeetingService-->MeetingController: Meeting
+MeetingController-->Client: 201 {id, status=PENDING}
+
+==Phase B — Start live session (WebSocket)==
+note over Client,MeetingGateway #lightgreen: ✅ WS auth flow → xem Flow 3
+Client->MeetingGateway: c2s:meeting:start\n{meetingId, language?, diarization?}
+MeetingGateway->MeetingService: startLiveSession(meetingId, userId)
+MeetingService->meetings: SELECT meeting WHERE id & user
+alt status != PENDING/TRANSCRIBED/FAILED
+MeetingService-->MeetingGateway: throw MEETING_SESSION_ALREADY_ACTIVE
+MeetingGateway-->Client: s2c:meeting:error
+end
+MeetingService->meetings: UPDATE status=LIVE_RECORDING\nsegments=[], liveStartedAt=NOW()
+MeetingService-->MeetingGateway: Meeting(LIVE_RECORDING)
+MeetingGateway->SonioxProvider: openSession({apiKey, model, sampleRate=16000, language, diarization})
+SonioxProvider->Soniox: WS connect + config frame
+Soniox-->SonioxProvider: open ack
+SonioxProvider-->MeetingGateway: SonioxSession(id=uuid)
+MeetingGateway->SentenceAggregator: new SentenceAggregator()
+MeetingGateway->MeetingGateway: sessions.set(userId, ctx)\nsocket.join("meeting:"+id)
+MeetingGateway-->Client: s2c:meeting:started\n{meetingId, sessionId, language}
+
+==Phase C — Audio stream + token routing==
+loop mỗi audio chunk (≤ 64KB)
+Client->MeetingGateway: c2s:meeting:audio_chunk (binary)
+MeetingGateway->MeetingGateway: validate size, coerce Buffer
+MeetingGateway->SonioxProvider: session.sendAudio(buffer)
+SonioxProvider->Soniox: binary frame
+Soniox-->SonioxProvider: JSON {tokens[]}
+SonioxProvider->SonioxProvider: normalize, detect sentinels (<end>, <fin>)
+SonioxProvider-->MeetingGateway: onToken(token)
+MeetingGateway->SentenceAggregator: pushToken(token) [chỉ giữ isFinal=true]
+MeetingGateway-->Client: s2c:meeting:transcript_token\n{text, isFinal, speaker?, ms?}
+end
+
+==Phase D — Sentence finalize & persist==
+alt Soniox emit endpoint OR client gửi finalize_sentence
+Soniox->SonioxProvider: token <end> hoặc <fin>
+SonioxProvider-->MeetingGateway: onControl({type: endpoint|finalize_complete})
+MeetingGateway->SentenceAggregator: flush()
+SentenceAggregator-->MeetingGateway: MeetingSegment{text, speaker, ms, confidence}
+MeetingGateway->MeetingService: appendSegment(meetingId, segment)
+MeetingService->meetings: UPDATE segments = segments || jsonb_array(seg)
+MeetingGateway-->Client: s2c:meeting:sentence
+end
+
+==Phase E — Stop session==
+alt Client chủ động dừng
+Client->MeetingGateway: c2s:meeting:stop
+else Disconnect / Soniox close / Supersede
+note over MeetingGateway #khaki: 🟡 mọi path → tearDown(reason)
+end
+MeetingGateway->MeetingGateway: tearDown (idempotent)
+MeetingGateway->SentenceAggregator: flush() (drain còn lại)
+MeetingGateway->SonioxProvider: close() [send EOS, wait 4s grace]
+SonioxProvider->Soniox: close frame
+Soniox-->SonioxProvider: close ack
+alt reason ∈ {client_stop, provider_close:1000, superseded}
+MeetingGateway->MeetingService: endLiveSession(meetingId, userId)
+MeetingService->meetings: UPDATE status=TRANSCRIBED\ntranscript=segments.join("\n")\nliveEndedAt=NOW()
+else error/disconnect
+MeetingGateway->MeetingService: failLiveSession(meetingId, userId)
+MeetingService->meetings: UPDATE status=FAILED
+end
+MeetingGateway-->Client: s2c:meeting:stopped\n{reason, totalSegments}
+
+==Phase F — Recap generation (REST, batch path)==
+note over Client #khaki: 🟡 hiện tại recap đi qua REST + Whisper batch, KHÔNG dùng transcript từ live session
+Client->MeetingController: POST /meetings/:id/recap
+MeetingController->MeetingController: @CoinCost(10) → CoinGuard pre-check balance ≥ 10
+MeetingController->MeetingService: processRecap(meetingId, userId)
+MeetingService->meetings: SELECT meeting; validate status≠PROCESSING & storageKey≠null
+MeetingService->meetings: UPDATE status=PROCESSING
+MeetingService->>EventBus: emit "meeting.recap.started"
+note over EventBus #khaki: 🟡 no listener
+MeetingService->SpeechService: createJob({storageKey, language, provider=openai-whisper})
+SpeechService->speech_jobs: INSERT speech_job status=queued
+SpeechService-->MeetingService: SpeechJob
+MeetingService->SpeechService: processJob(jobId)
+SpeechService->speech_jobs: UPDATE status=processing, attempts+1
+SpeechService->StorageR2: getStream(PRIVATE, storageKey)
+StorageR2-->SpeechService: audio stream
+SpeechService->OpenAIWhisper: transcribe(stream, options)
+OpenAIWhisper-->SpeechService: {text, durationSeconds}
+SpeechService->speech_jobs: UPDATE status=completed, cost_units=duration
+SpeechService-->MeetingService: transcript text
+MeetingService->meetings: UPDATE transcript, speech_job_id, status=TRANSCRIBED
+
+MeetingService->RecapGenerator: generate(transcript, language)
+RecapGenerator->OpenAIGPT: chat.completions.create\nmodel=gpt-4o-mini\nresponse_format=json_object
+OpenAIGPT-->RecapGenerator: JSON {summary, keyPoints, actionItems, decisions, nextSteps}
+RecapGenerator-->MeetingService: MeetingRecap
+MeetingService->meetings: UPDATE recap, recap_structured, status=RECAP_READY, coins_spent=10
+
+==Phase G — Atomic coin deduct==
+MeetingService->CoinService: deduct(userId, 10, {source:USAGE, referenceId:meetingId})
+activate CoinService
+CoinService->coin_balances: SELECT ... FOR UPDATE (pessimistic_write)
+alt balance < 10
+CoinService-->MeetingService: throw COIN_INSUFFICIENT_BALANCE
+MeetingService->meetings: UPDATE status=FAILED
+MeetingService->>EventBus: emit "meeting.recap.failed"
+end
+CoinService->coin_balances: UPDATE balance -= 10
+CoinService->coin_balances: INSERT coin_transaction {amount=-10, source=USAGE}
+deactivate CoinService
+CoinService-->MeetingService: ok
+
+MeetingService->>EventBus: emit "meeting.recap.completed" {meetingId, userId, coinsSpent:10}
+note over EventBus #khaki: 🟡 no listener wired
+
+MeetingService-->MeetingController: Meeting(RECAP_READY)
+MeetingController-->Client: 200 {recap, recap_structured}
+
+==Status legend==
+note over EventBus #khaki: 🟡 emit-only, no @OnEvent
+note over SpeechService #khaki: 🟡 BullMQ queue planned (ADR-005) nhưng đang sync call
+note over OpenAIWhisper #lightgreen: ✅ wrapped per ADR-004
+note over SonioxProvider #lightgreen: ✅ adapter layer, error mapping đầy đủ

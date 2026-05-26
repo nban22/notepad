@@ -1,0 +1,160 @@
+title Flow 3 — WebSocket auth → Session lifecycle (current state, 2026-05-26)
+
+actor Client
+boundary "Socket.IO\n/meetings ns"
+participant MeetingGateway
+participant JwtService
+participant MeetingService
+database meetings
+participant SonioxProvider
+participant SonioxSession
+boundary Soniox
+participant SentenceAggregator
+
+autonumber 1
+
+==Phase 1 — Handshake & JWT auth==
+Client->"Socket.IO\n/meetings ns": WS connect wss://.../meetings\nauth: {token: "eyJhbGc..."}
+"Socket.IO\n/meetings ns"->MeetingGateway: handleConnection(socket)
+MeetingGateway->MeetingGateway: extractToken(socket.handshake.auth.token)
+alt token missing / not string
+MeetingGateway->>Client: s2c:meeting:error {AUTH_UNAUTHORIZED}
+MeetingGateway-xClient: disconnect(true) close=4001
+end
+MeetingGateway->JwtService: verifyAsync<JwtPayload>(token)
+alt invalid / expired
+JwtService-->MeetingGateway: throw
+MeetingGateway->>Client: s2c:meeting:error {AUTH_TOKEN_INVALID}
+MeetingGateway-xClient: disconnect(true) close=4001
+end
+JwtService-->MeetingGateway: {sub:userId, email}
+MeetingGateway->MeetingGateway: socket.data = {userId, email}\nsocket.join("user:"+userId)
+note over MeetingGateway #lightgreen: ✅ JWT-at-handshake, không verify per-message
+
+==Phase 2 — Start live session==
+Client->MeetingGateway: c2s:meeting:start {meetingId, language?, diarization?, contextHints?}
+MeetingGateway->MeetingGateway: requireUserId + validate meetingId
+opt sessions.get(userId) đã tồn tại
+note over MeetingGateway #lightgreen: ✅ supersession — new request wins
+MeetingGateway->>Client: s2c:meeting:error {MEETING_SESSION_ALREADY_ACTIVE} (TO OLD SOCKET)
+MeetingGateway->MeetingGateway: tearDown(oldSession, "superseded")
+end
+MeetingGateway->MeetingService: startLiveSession(meetingId, userId)
+MeetingService->meetings: SELECT + validate ownership + status
+alt status đã LIVE_RECORDING
+MeetingService-->MeetingGateway: throw MEETING_SESSION_ALREADY_ACTIVE
+MeetingGateway->>Client: s2c:meeting:error
+end
+MeetingService->meetings: UPDATE status=LIVE_RECORDING\nsegments=[], liveStartedAt=NOW()
+MeetingService-->MeetingGateway: Meeting
+MeetingGateway->SonioxProvider: openSession(options)
+SonioxProvider->Soniox: WS connect (10s handshake timeout)
+Soniox-->SonioxProvider: open
+SonioxProvider->Soniox: send config frame {apiKey, model, audio_format=pcm_s16le, sample_rate=16000, language_hints, diarization, context.terms}
+SonioxProvider->SonioxProvider: new SonioxSession(id=uuid)\nstart keepalive timer (5s)
+SonioxProvider-->MeetingGateway: SonioxSession
+MeetingGateway->SentenceAggregator: new SentenceAggregator()
+MeetingGateway->MeetingGateway: register handlers\n- onToken → handleToken\n- onControl → flushSentence\n- onError → emitError\n- onClose → tearDown
+MeetingGateway->MeetingGateway: sessions.set(userId, ctx)\nsocket.join("meeting:"+id)
+MeetingGateway->>Client: s2c:meeting:started {meetingId, sessionId, language}
+
+==Phase 3 — Audio streaming loop==
+loop mỗi audio chunk
+Client->MeetingGateway: c2s:meeting:audio_chunk (Buffer | ArrayBuffer | Uint8Array)
+MeetingGateway->MeetingGateway: lookupSession (validate socket match)
+alt session không tồn tại
+MeetingGateway->>Client: s2c:meeting:error {MEETING_SESSION_INVALID_STATE}
+end
+MeetingGateway->MeetingGateway: coerceBuffer(chunk)
+alt size > 64KB
+MeetingGateway->>Client: s2c:meeting:error {MEETING_AUDIO_TOO_LARGE, received, max}
+end
+MeetingGateway->SonioxSession: sendAudio(buffer)
+alt session closing/closed OR ws not open
+SonioxSession->SonioxSession: silent drop
+end
+SonioxSession->Soniox: binary frame
+Soniox-->SonioxSession: JSON {tokens[], final_audio_proc_ms, finished?, error?}
+alt error trong response
+SonioxSession->SonioxSession: mapSonioxError → AppException\n(SPEECH_SONIOX_AUTH_FAILED | _RATE_LIMITED | _BUDGET_EXHAUSTED | PROVIDER_ERROR)
+SonioxSession->>MeetingGateway: onError(err)
+MeetingGateway->>Client: s2c:meeting:error
+end
+loop mỗi token
+alt sentinel <end> / <fin>
+SonioxSession->>MeetingGateway: onControl({type:endpoint|finalize_complete})
+else token thường (text ≠ "")
+SonioxSession->>MeetingGateway: onToken({text, isFinal, speaker?, startMs?, endMs?, confidence?})
+MeetingGateway->>Client: s2c:meeting:transcript_token
+MeetingGateway->SentenceAggregator: pushToken(token) [drop nếu isFinal=false]
+end
+end
+end
+
+==Phase 4 — Sentence finalize==
+alt Soniox endpoint detected
+SonioxSession->>MeetingGateway: onControl(endpoint)
+else Client force-finalize
+Client->MeetingGateway: c2s:meeting:finalize_sentence
+MeetingGateway->MeetingGateway: rate-limit ≥ 2s từ lastFinalizeAt
+MeetingGateway->SonioxSession: forceFinalize()
+SonioxSession->Soniox: {type: finalize}
+Soniox-->SonioxSession: <fin> sentinel
+SonioxSession->>MeetingGateway: onControl(finalize_complete)
+end
+MeetingGateway->SentenceAggregator: flush()
+SentenceAggregator-->MeetingGateway: MeetingSegment | null
+opt segment ≠ null
+MeetingGateway->MeetingService: appendSegment(meetingId, segment)
+MeetingService->meetings: UPDATE segments = segments || jsonb_array
+MeetingGateway->>Client: s2c:meeting:sentence {text, speaker, ms, committedAt}
+end
+
+==Phase 5 — Heartbeat (optional)==
+opt client gửi ping
+Client->MeetingGateway: c2s:meeting:ping
+MeetingGateway->>Client: s2c:meeting:pong {ts: now}
+end
+note over SonioxSession #lightgreen: ✅ Soniox keepalive (internal, 5s) — không leak ra client
+
+==Phase 6 — Teardown (4 trigger paths, idempotent)==
+alt client chủ động
+Client->MeetingGateway: c2s:meeting:stop {meetingId}
+MeetingGateway->MeetingGateway: tearDown(ctx, "client_stop")
+else network disconnect
+"Socket.IO\n/meetings ns"->MeetingGateway: handleDisconnect(socket)
+MeetingGateway->MeetingGateway: validate socket.id khớp current session
+MeetingGateway->MeetingGateway: tearDown(ctx, "disconnect")
+else Soniox close
+Soniox->SonioxSession: close (code 1000 or other)
+SonioxSession->>MeetingGateway: onClose({reason, durationMs})
+MeetingGateway->MeetingGateway: tearDown(ctx, "provider_close:<code>")
+else superseded
+note over MeetingGateway #lightgreen: ✅ đã handle ở Phase 2
+end
+
+MeetingGateway->MeetingGateway: idempotency guard (teardownStarted)
+MeetingGateway->MeetingGateway: sessions.delete(userId)
+MeetingGateway->SentenceAggregator: flush() (drain còn lại)
+MeetingGateway->SonioxSession: close() [send EOS, wait FINISH_GRACE_MS=4s, terminate nếu timeout]
+SonioxSession->Soniox: empty frame (EOS)
+Soniox-->SonioxSession: close ack
+alt reason ∈ {client_stop, provider_close:1000, superseded}
+MeetingGateway->MeetingService: endLiveSession(meetingId, userId)
+MeetingService->meetings: UPDATE status=TRANSCRIBED\ntranscript=segments.join("\n")\nliveEndedAt=NOW()
+else
+MeetingGateway->MeetingService: failLiveSession(meetingId, userId)
+MeetingService->meetings: UPDATE status=FAILED, liveEndedAt=NOW() (giữ segments)
+end
+MeetingGateway->>Client: s2c:meeting:stopped {reason, totalSegments}
+
+==Phase 7 — Error envelope (xuyên suốt)==
+note over MeetingGateway #lightgreen: ✅ emitError(socket, err, meetingId)\n→ s2c:meeting:error {code, message, meetingId?}\nKhông leak stack trace
+note over MeetingGateway: Close codes:\n• 4001 = auth failure ✅ wired\n• 4003 forbidden 🟡 reserved\n• 4029 rate-limit 🟡 reserved\n• 4500 internal 🟡 reserved
+
+==Status legend==
+note over "Socket.IO\n/meetings ns" #khaki: 🟡 CORS origin: true (dev OK, prod cần restrict)
+note over SonioxProvider,Soniox #lightgreen: ✅ adapter pattern, error mapping đầy đủ
+note over SentenceAggregator #lightgreen: ✅ pure class, lọc partial tokens, average confidence, dominant speaker
+participant "R2 audio persist" #lightpink
+note over "R2 audio persist" #lightpink: ❌ không lưu audio R2 khi live\n(chỉ segments metadata vào JSONB)
