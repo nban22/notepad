@@ -1,0 +1,154 @@
+title Flow 2 — Stripe checkout → Webhook → Order state (current state, 2026-05-26)
+
+actor Client
+participant BillingController
+participant BillingService
+participant StripeProvider
+boundary Stripe
+database payment_orders
+database payment_transactions
+database payment_webhooks
+database user_subscriptions
+database coin_balances
+participant WebhookController
+participant WebhookHandler
+participant EventBus
+participant BillingListener
+participant CoinService
+
+autonumber 1
+
+==Phase A — Checkout initiation==
+Client->BillingController: POST /billing/checkout\n{type, referenceId, providerName?, successUrl, cancelUrl}
+BillingController->BillingService: createCheckout(userId, dto)
+BillingService->BillingService: resolve provider (default STRIPE)
+BillingService->BillingService: resolve target (Plan or CoinPackage)\nextract amount, currency, coinsToGrant, externalPriceId
+BillingService->StripeProvider: ensureCustomerId(userId, email)
+opt customer not cached in prior order metadata
+StripeProvider->Stripe: stripe.customers.create({email, metadata:{userId}})
+Stripe-->StripeProvider: customerId "cus_xxx"
+end
+StripeProvider-->BillingService: customerId
+BillingService->BillingService: generateUniqueOrderCode()
+BillingService->payment_orders: INSERT order\nstatus=PENDING, coinsGranted=false\nmetadata={provider, stripeCustomerId}
+
+==Phase B — Stripe create checkout session==
+BillingService->StripeProvider: createCheckoutSession({orderCode, amount, customerId, mode, externalPriceId})
+StripeProvider->Stripe: stripe.checkout.sessions.create\nmode=payment|subscription\nclient_reference_id=orderCode\nmetadata={orderCode, userId}
+alt Stripe error
+Stripe-->StripeProvider: StripeError (rate_limit / signature / other)
+StripeProvider-->BillingService: throw AppException\n(PAYMENT_RATE_LIMITED | _CHECKOUT_FAILED)
+BillingService-->BillingController: error (order vẫn PENDING → user retry được)
+BillingController-->Client: 4xx error
+end
+Stripe-->StripeProvider: {sessionId, url, expiresAt}
+StripeProvider-->BillingService: CheckoutSessionResult
+
+==Phase C — Two-transaction commit==
+group atomic TX
+BillingService->payment_transactions: INSERT txn\nproviderTxnId=sessionId\nstatus=PENDING
+BillingService->payment_orders: UPDATE order\nstatus=PROCESSING\nmetadata.checkoutSessionId=sessionId
+end
+BillingService-->BillingController: {orderCode, checkoutUrl, expiresAt}
+BillingController-->Client: 200 {checkoutUrl}
+
+==Phase D — User pays (offline với Stripe UI)==
+Client->Stripe: redirect → Stripe Checkout
+Stripe->Stripe: user nhập card, 3DS, etc.
+Stripe-->Client: redirect successUrl?order=...
+
+==Phase E — Webhook receipt & dedup==
+Stripe->WebhookController: POST /webhooks/stripe\nheader: stripe-signature\nbody: raw event
+WebhookController->WebhookController: validate provider param
+WebhookController->WebhookHandler: handle(provider, rawBody, signature)
+WebhookHandler->StripeProvider: parseWebhookEvent(payload, signature)
+StripeProvider->Stripe: stripe.webhooks.constructEvent (verify sig)
+alt signature invalid
+Stripe-->StripeProvider: SignatureVerificationError
+StripeProvider-->WebhookHandler: throw PAYMENT_WEBHOOK_INVALID_SIGNATURE
+WebhookHandler-->WebhookController: 400
+end
+Stripe-->StripeProvider: parsed Stripe event
+StripeProvider->StripeProvider: projectEvent → NormalizedWebhookEvent\nmapEventType(checkout.session.completed → CHECKOUT_COMPLETED)
+StripeProvider-->WebhookHandler: NormalizedEvent
+
+WebhookHandler->payment_webhooks: INSERT webhook (provider, eventId, payload, processed=false)
+alt unique violation (duplicate)
+payment_webhooks-->WebhookHandler: PG 23505
+WebhookHandler-->WebhookController: {received:true, duplicate:true}
+WebhookController-->Stripe: 200
+end
+payment_webhooks-->WebhookHandler: ok
+WebhookHandler->>EventBus: emit "payment.webhook.received"\n{provider, eventId, eventType, normalized}
+WebhookHandler-->WebhookController: {received:true}
+WebhookController-->Stripe: 200
+note over WebhookController #lightgreen: ✅ luôn ack 200, Stripe dừng retry
+
+==Phase F — Async listener: complete order==
+EventBus->>BillingListener: @OnEvent("payment.webhook.received")
+BillingListener->BillingListener: switch on eventType
+alt CHECKOUT_COMPLETED
+group TX1 — atomic state transition
+BillingListener->payment_orders: SELECT ... FOR UPDATE\nWHERE orderCode=event.orderCode
+alt order missing OR coinsGranted=true OR status=COMPLETED
+BillingListener-->BillingListener: idempotent skip → return null
+end
+alt status NOT IN (PENDING, PROCESSING)
+BillingListener-->BillingListener: throw PAYMENT_ORDER_INVALID_STATE
+end
+BillingListener->payment_orders: UPDATE status=COMPLETED
+BillingListener->payment_transactions: UPDATE txns status=SUCCEEDED, paidAt=now, gatewayResponse=raw
+end
+
+==Phase G — Post-commit side effects==
+opt order.type = SUBSCRIPTION
+BillingListener->user_subscriptions: cancel prior ACTIVE subs (if any)
+BillingListener->user_subscriptions: INSERT user_subscription\nstatus=ACTIVE, periodStart/End, stripeSubscriptionId
+BillingListener->>EventBus: emit "payment.subscription.activated"
+end
+
+opt order.coinsGranted=false AND coinsToGrant > 0
+BillingListener->CoinService: topup(userId, coinsToGrant, {source, referenceId:orderId})
+activate CoinService
+CoinService->coin_balances: SELECT ... FOR UPDATE
+opt row missing
+CoinService->coin_balances: INSERT ON CONFLICT DO NOTHING; re-lock
+end
+CoinService->coin_balances: UPDATE balance += coinsToGrant
+CoinService->coin_balances: INSERT coin_transaction
+deactivate CoinService
+BillingListener->payment_orders: UPDATE coinsGranted=true (idempotency flag)
+end
+
+BillingListener->>EventBus: emit "payment.order.completed"
+opt type = COIN_PACKAGE
+BillingListener->>EventBus: emit "coin.package.purchased"
+end
+BillingListener->payment_webhooks: markWebhookProcessed (processed=true)
+else PAYMENT_FAILED
+BillingListener->payment_orders: UPDATE status=FAILED
+BillingListener->payment_transactions: UPDATE txn status=FAILED
+BillingListener->>EventBus: emit "payment.order.failed"
+else SUBSCRIPTION_RENEWED (invoice.payment_succeeded)
+BillingListener->user_subscriptions: UPDATE periodStart/End
+opt plan.coinsGrant > 0
+BillingListener->CoinService: topup({source:SUBSCRIPTION_BONUS})
+end
+BillingListener->>EventBus: emit "payment.subscription.renewed"
+else SUBSCRIPTION_CANCELED
+BillingListener->user_subscriptions: UPDATE status=CANCELED
+BillingListener->>EventBus: emit "payment.subscription.canceled"
+else REFUND_ISSUED
+note over BillingListener #khaki: 🟡 event nhận diện được\nnhưng reverse coin / mark REFUNDED chưa wire
+end
+alt listener throws
+note over BillingListener #lightgreen: ✅ catch + markWebhookErrored\n(không rethrow vì đã ack 200)
+end
+
+==Status legend==
+note over StripeProvider #lightgreen: ✅ IPaymentProvider, error mapping đầy đủ
+note over payment_webhooks #lightgreen: ✅ dedup unique(provider, event_id)
+note over payment_orders #lightgreen: ✅ pessimistic lock + coinsGranted idempotency
+note over BillingListener #khaki: 🟡 refund logic + BullMQ reconciliation TODO
+participant "VNPay/MoMo/ZaloPay" #lightpink
+note over "VNPay/MoMo/ZaloPay" #lightpink: ❌ enum reserved, provider class chưa implement
